@@ -20,7 +20,7 @@
   let mouseSens = 1,
     diffName = "normal",
     texLoader;
-  const ASSET_V = "5";
+  const ASSET_V = "6";
   const DIFF = {
     easy: { hp: 0.7, spd: 0.85, dmg: 0.55, acc: 0.6, react: 1.5, shooters: 1 },
     normal: { hp: 1, spd: 1, dmg: 1, acc: 1, react: 1, shooters: 2 },
@@ -396,7 +396,8 @@
       if (n > 1 && player.health > 0)
         player.health = Math.min(player.maxHealth, player.health + 25);
     };
-    enemies.spawnWave();
+    // Onda 1 não é spawnada aqui: o timer de respawn do EnemyManager
+    // (respawnDelay = 6 s) dispara a primeira onda, dando grace ao jogador.
     running = true;
     window.__gameRunning = true;
     clock.start();

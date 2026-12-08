@@ -342,7 +342,7 @@
     spawnWave() {
       this.waveNumber++;
       const n = this.waveNumber;
-      const total = Math.min(4 + n * 2, 16);
+      const total = n === 1 ? 4 : Math.min(4 + n * 2, 16);
       const marks = n >= 3 ? Math.min(3, Math.floor((n - 1) / 2)) : 0;
       const heavies = n >= 4 ? Math.min(2, Math.floor((n - 2) / 3)) : 0;
       const rushers = n >= 2 ? Math.floor(total * 0.3) : 0;
@@ -649,6 +649,34 @@
         this._think(e, dt, pEye, pFeet, player);
         this._move(e, dt);
         this._animate(e);
+      }
+      // ── colisão jogador ↔ inimigos (círculos no plano XZ) ──
+      {
+        const PR = player.radius || 0.4,
+          ER = 0.5,
+          MIN = PR + ER;
+        const pp = player.position;
+        let touched = false;
+        for (const e of this.enemies) {
+          if (e.dead) continue;
+          const p = e.mesh.position;
+          if (Math.abs(p.y - pp.y) > 1.5) continue; // jogador em plano muito diferente
+          const dx = p.x - pp.x,
+            dz = p.z - pp.z,
+            d2 = dx * dx + dz * dz;
+          if (d2 >= MIN * MIN) continue;
+          const d = Math.sqrt(d2);
+          const inv = d > 1e-4 ? 1 / d : 0;
+          const nx = d > 1e-4 ? dx * inv : 1,
+            nz = d > 1e-4 ? dz * inv : 0;
+          const push = (MIN - d) * 0.5;
+          p.x += nx * push;
+          p.z += nz * push;
+          pp.x -= nx * push;
+          pp.z -= nz * push;
+          touched = true;
+        }
+        if (touched) this.world.resolve(pp, PR, pp.y); // não deixa o empurrão cravar o jogador na parede
       }
       // remove corpos
       for (let i = this.enemies.length - 1; i >= 0; i--) {

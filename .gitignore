@@ -1,4 +1,6 @@
 backup/
+build/
+__pycache__/
 .ollamapilot/
 assets/textures/olds/
 Links.txt

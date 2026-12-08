@@ -178,8 +178,9 @@
       const t = this.templates[key];
       if (t && t.scene) {
         model = t.scene.clone(true);
+        // glTF Y-up (Y=cima) -> espaco da camera: R_y(pi/2) so mapeia
+        // comprimento X->frente, altura Y->cima, espessura Z->direita.
         model.rotation.set(0, Math.PI / 2, 0);
-        model.rotateOnAxis(new THREE.Vector3(1, 0, 0), Math.PI / 2);
         model.updateMatrixWorld(true);
         const b0 = new THREE.Box3().setFromObject(model),
           c0 = b0.getCenter(new THREE.Vector3()),
@@ -213,7 +214,6 @@
       pivot.add(model);
       pivot.updateMatrixWorld(true);
       const bb = new THREE.Box3().setFromObject(pivot);
-      this._arms(pivot, bb, i);
       this.slots[i].muzzle.set(
         (bb.min.x + bb.max.x) / 2,
         (bb.min.y + bb.max.y) / 2 + 0.01,
@@ -223,66 +223,6 @@
       pivot.visible = false;
       this.camera.add(pivot);
       this.slots[i].view = pivot;
-    }
-    // Braços/mãos do jogador (geometria simples) — mão direita na empunhadura, esquerda sob o cano
-    _arms(pivot, bb, i) {
-      const sleeve = new THREE.MeshStandardMaterial({
-        color: 0x2c3720,
-        roughness: 0.9,
-      });
-      const glove = new THREE.MeshStandardMaterial({
-        color: 0x0e1012,
-        roughness: 0.7,
-      });
-      const skin = new THREE.MeshStandardMaterial({
-        color: 0x80573f,
-        roughness: 0.8,
-      });
-      const arm = (hand, dirx, len) => {
-        const g = new THREE.Group();
-        const fore = new THREE.Mesh(
-          new THREE.BoxGeometry(0.11, 0.11, len),
-          sleeve,
-        );
-        fore.position.z = len / 2 + 0.05;
-        const wrist = new THREE.Mesh(
-          new THREE.BoxGeometry(0.085, 0.085, 0.05),
-          skin,
-        );
-        wrist.position.z = 0.04;
-        const palm = new THREE.Mesh(
-          new THREE.BoxGeometry(0.1, 0.09, 0.13),
-          glove,
-        );
-        palm.position.z = -0.01;
-        g.add(fore, wrist, palm);
-        g.position.copy(hand);
-        g.rotation.set(0.12, dirx, 0, "YXZ");
-        g.traverse((o) => {
-          if (o.isMesh) {
-            o.castShadow = false;
-            o.frustumCulled = false;
-          }
-        });
-        return g;
-      };
-      const cx = (bb.min.x + bb.max.x) / 2,
-        zr = bb.max.z - (bb.max.z - bb.min.z) * 0.28,
-        y0 = bb.min.y + 0.04;
-      const right = arm(new THREE.Vector3(cx, y0, zr), -0.35, 0.55);
-      pivot.add(right);
-      if (i !== 0) {
-        const left = arm(
-          new THREE.Vector3(
-            cx,
-            bb.min.y + 0.08,
-            bb.min.z + (bb.max.z - bb.min.z) * 0.38,
-          ),
-          0.55,
-          0.65,
-        );
-        pivot.add(left);
-      }
     }
     _show() {
       this.slots.forEach((s, i) => {
