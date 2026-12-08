@@ -2,6 +2,7 @@
 
 - Texturas PBR (areia, arenito, paralelepípedo, tijolo, tábuas): Poly Haven — CC0 (polyhaven.com)
 - Modelos low-poly (props/armas/soldado): Lowpoly Squad Kit — CC0
+- Viewmodels das 6 armas do jogador (assets/guns/weapon_*.glb): reconstruídos do zero em Blender (build_guns_v2.py, geometria procedural própria — sem licence de terceiros)
 - Heavy (inimigo blindado): derivado do soldado Lowpoly Squad Kit (CC0), processado em Blender (placas de armadura low-poly skinned)
 - Sons de tiro (gunshots): LarkPay — OpenGameArt — CC0
 - Sons de recarga (gun-reload-sounds): Joaken — OpenGameArt — CC0
