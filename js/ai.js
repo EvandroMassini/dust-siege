@@ -4,7 +4,8 @@
 //  • navegação: A* em grade (sem atravessar paredes), suavização de caminho, separação entre inimigos
 //  • estados: PATROL → INVESTIGATE → COMBAT ⇄ COVER; reposicionamento (peek/flanco), strafe, recuo
 //  • tiro com precisão dependente de distância/movimento, rajadas, recarga, traçantes e som posicional
-//  • 4 tipos: grunt (fuzil), rusher (SMG), marksman (sniper), heavy (lançador de foguetes)
+//  • 4 tipos: grunt (fuzil), rusher (SMG), marksman (sniper), heavy (lançador de foguetes); especiais e robôs em foes.js
+//  • chefe a cada 5 ondas: metralha, salva de foguetes e fúria com reforços abaixo de 50% de vida
 // ═══════════════════════════════════════════════════════════
 (function () {
   "use strict";
@@ -28,11 +29,9 @@
       dmg: 7,
       react: 0.55,
       mag: 30,
-      tint: { Tops: 0x8fa06a, Bottoms: 0x6f7058, Hats: 0x66774a },
       flank: 0.6,
     },
     rusher: {
-      model: "alt",
       key: "smg",
       wIdx: 1,
       grip: "rifle",
@@ -49,16 +48,9 @@
       dmg: 5,
       react: 0.4,
       mag: 40,
-      tint: {
-        Tops: 0xc9604a,
-        Bottoms: 0x5a4a44,
-        Hats: 0xa03a30,
-        vanguard: 0x8a8f86,
-      },
       flank: 0.8,
     },
     marksman: {
-      model: "alt",
       key: "sniper",
       wIdx: 4,
       grip: "rifle",
@@ -75,16 +67,10 @@
       dmg: 30,
       react: 0.9,
       mag: 5,
-      tint: {
-        Tops: 0x6a7a8a,
-        Bottoms: 0x444c58,
-        Hats: 0x333a44,
-        vanguard: 0x707a86,
-      },
+      gunScale: 1.35,
       flank: 0.1,
     },
     heavy: {
-      model: "heavy",
       key: "launcher",
       wIdx: 5,
       grip: "heavy",
@@ -101,11 +87,36 @@
       dmg: 0,
       react: 0.8,
       mag: 99,
-      tint: { Tops: 0x5a6a9a, Bottoms: 0x40465e, Hats: 0x30384e },
       flank: 0.1,
+      size: 1.16,
+      gunScale: 1.8,
+      poise: true, // não é interrompido ao levar tiro
       rocket: true,
     },
+    boss: {
+      key: "rifle",
+      wIdx: 2,
+      grip: "rifle",
+      hp: 1400,
+      speed: 2.6,
+      run: 4.2,
+      acc: 0.42,
+      range: 55,
+      prefMin: 6,
+      prefMax: 20,
+      rate: 10,
+      burst: [14, 22],
+      pause: [1.4, 2.4],
+      dmg: 5,
+      react: 0.7,
+      mag: 999,
+      flank: 0.2,
+      size: 1.5,
+      gunScale: 2,
+      poise: true,
+    },
   };
+  Object.assign(TYPES, window.Foes.types(TYPES));
   const GRIP = {
     rifle: {
       idle: ["idle_rifle", "idle"],
@@ -123,6 +134,10 @@
     },
   };
 
+  const MAX_ALIVE = 16; // teto absoluto em cena
+  const NEXT_SQUAD = 2.5; // folga entre derrubar um esquadrão e chegar o próximo
+  const BOSS_EVERY = 5;
+
   class EnemyManager {
     constructor(
       scene,
@@ -131,13 +146,9 @@
       world,
       arena,
       onDamagePlayer,
-      altTemplate,
-      heavyTemplate,
     ) {
       this.scene = scene;
       this.template = template;
-      this.alt = altTemplate || null;
-      this.heavyTpl = heavyTemplate || null;
       this.guns = gunTemplates || {};
       this.world = world;
       this.arena = arena;
@@ -145,10 +156,27 @@
       this.enemies = [];
       this.waveNumber = 0;
       this.respawnTimer = 0;
-      this.respawnDelay = 6;
+      this.respawnDelay = 4;
+      this.queue = []; // tipos que ainda vão entrar nesta onda
+      this.reinfT = 0;
+      this.squadId = 0;
+      this._hot = new Set(); // esquadrões que já estão atrás do jogador
+      this.waveActive = false;
+      this.mines = []; // minas dos sapadores
+      this.timers = []; // efeitos com atraso (explosões de quem caiu)
+      this.special = null; // inimigo próprio da fase
+      this.bossKind = "juggernaut";
+      this.hold = false; // true enquanto a loja está aberta
+      this.waveK = { acc: 1, dmg: 1, react: 1, shooters: 2 };
+      this.onWaveClear = null;
+      this.onDamage = null;
+      this.boss = null;
+      this.onBoss = null;
       this.diff = { hp: 1, spd: 1, dmg: 1, acc: 1, react: 1, shooters: 3 };
       this.player = null;
       this.t = 0;
+      this.countK = 1; // regras do desafio do dia
+      this.deathBoom = false;
       this.onWave = null;
       this.onKill = null;
       this.onDrop = null;
@@ -210,60 +238,61 @@
       return null;
     }
 
+    // chama fn depois de t segundos de jogo (respeita a pausa)
+    later(t, fn) {
+      this.timers.push({ t, fn });
+    }
+
     _spawnOne(x, z, typeName) {
-      const cfg = TYPES[typeName];
+      const kind = typeName === "boss" ? this.bossKind : null,
+        look = kind && window.Foes.BOSSES[kind],
+        cfg = look ? { ...TYPES.boss, ...look.cfg } : TYPES[typeName];
       let group,
         mixer = null,
-        socket = null;
-      const tpl =
-        cfg.model === "alt" && this.alt
-          ? this.alt
-          : cfg.model === "heavy" && this.heavyTpl
-            ? this.heavyTpl
-            : this.template;
-      if (tpl && tpl.scene) {
+        socket = null,
+        gear = {};
+      const size = cfg.size || 1;
+      const tpl = this.template;
+      let grip = null;
+      if (cfg.robot && window.EnemyGear.ready()) {
+        const bot = window.EnemyGear.robot(typeName);
+        group = bot.group;
+        gear = { rig: bot.rig };
+        socket = bot.rig.muzzle || null;
+      } else if (tpl && tpl.scene) {
         group = this._clone(tpl);
-        const bb = new THREE.Box3().setFromObject(group),
-          h = bb.max.y - bb.min.y;
-        const sc = h > 0 ? 1.95 / h : 1;
-        group.scale.multiplyScalar(
-          sc * (typeName === "heavy" ? 1.08 : typeName === "rusher" ? 0.97 : 1),
-        );
-        // variações de cor por tipo (mesh por mesh)
+        if (!this._fit) {
+          const bb = new THREE.Box3().setFromObject(group), h = bb.max.y - bb.min.y;
+          this._fit = h > 0 ? 1.95 / h : 1;
+        }
+        group.scale.multiplyScalar(this._fit * size);
         group.traverse((o) => {
           if (!o.isMesh) return;
-          const t = cfg.tint[(o.name || "").split("_")[0]];
-          if (t !== undefined)
-            (Array.isArray(o.material) ? o.material : [o.material]).forEach(
-              (m) => m.color && m.color.setHex(t),
-            );
           o.castShadow = true;
           o.receiveShadow = true;
-          o.frustumCulled = false;
         });
         const gt = this.guns[cfg.key];
         socket = group.getObjectByName("Socket_Hand_R");
         if (gt && gt.scene && socket) {
           const gc = gt.scene.clone(true);
-          gc.traverse((o) => {
-            if (o.isMesh && o.material)
-              o.material = Array.isArray(o.material)
-                ? o.material.map((m) => m.clone())
-                : o.material.clone();
-          });
           // o rig do soldado está em cm (escala efetiva ~0.01): compensa para a arma ter tamanho real (metros)
           group.updateMatrixWorld(true);
           const ws = new THREE.Vector3();
           socket.getWorldScale(ws);
-          if (ws.x > 1e-6) gc.scale.setScalar(1 / ws.x);
+          const gs = (cfg.gunScale || 1.27) / ws.x;
+          gc.scale.setScalar(gs);
+          grip = { gun: gc, fore: window.EnemyGear.hold(gc, cfg.key, gs) };
           gc.traverse((o) => {
-            if (o.isMesh) {
-              o.castShadow = true;
-              o.frustumCulled = false;
-            }
+            if (!o.isMesh) return;
+            o.material = Array.isArray(o.material)
+              ? o.material.map((m) => m.clone())
+              : o.material.clone();
+            o.castShadow = true;
           });
           socket.add(gc);
         }
+        gear = window.EnemyGear.apply(typeName, kind, group, size);
+        if (gear.glint) this.scene.add(gear.glint);
         if (tpl.animations && tpl.animations.length)
           mixer = new THREE.AnimationMixer(group);
       } else {
@@ -279,10 +308,23 @@
       group.position.set(x, y, z);
       this.scene.add(group);
       const d = this.diff,
-        wv = 1 + 0.07 * (this.waveNumber - 1);
+        wn = Math.max(0, this.waveNumber - 1),
+        wv = 1 + 0.07 * Math.min(wn, 9) + 0.04 * Math.max(0, wn - 9);
       const e = {
         type: typeName,
+        kind,
+        name: look ? look.name : "",
+        atk: null,
+        forced: null,
         cfg,
+        size,
+        gear,
+        grip,
+        fly: cfg.robot && typeName === "drone" ? 2.4 : 0, // altura do voo
+        runK: 1,
+        salvoT: 6,
+        salvoN: 0,
+        burnAcc: 0,
         tpl,
         mesh: group,
         mixer,
@@ -322,17 +364,26 @@
         coverCd: 0,
         lookT: 0,
         patrolWait: Math.random() * 2,
-        huntT: 14 + Math.random() * 14,
+        huntT: 1.5 + Math.random() * 3,
         stuckT: 0,
         lastX: x,
         lastZ: z,
         flinchT: 0,
+        squad: this.squadId,
         dead: false,
         deathT: 0,
         spd: cfg.speed * d.spd,
       };
-      e.maxHp = e.hp;
       e.takeDamage = (amt, info) => this.damage(e, amt, info);
+      if (typeName === "boss") {
+        // cada chefe seguinte é mais resistente que o anterior
+        e.hp = Math.round(
+          e.hp * (1 + 0.5 * Math.max(0, this.waveNumber / BOSS_EVERY - 1)),
+        );
+        this.boss = e;
+        window.GameAudio.talk("boss", group.position, true);
+      }
+      e.maxHp = e.hp;
       this.enemies.push(e);
       this._play(e, "idle");
       return e;
@@ -342,15 +393,71 @@
     spawnWave() {
       this.waveNumber++;
       const n = this.waveNumber;
-      const total = n === 1 ? 4 : Math.min(4 + n * 2, 16);
-      const marks = n >= 3 ? Math.min(3, Math.floor((n - 1) / 2)) : 0;
-      const heavies = n >= 4 ? Math.min(2, Math.floor((n - 2) / 3)) : 0;
+      const bossWave = n % BOSS_EVERY === 0;
+      const d = this.diff;
+      const full = Math.min(1 + n * 2, 36) * (d.count || 1);
+      const total = Math.max(2, Math.round(this.countK * full * (bossWave ? 0.6 : 1))); // escolta menor
+      const marks = n >= 3 && !bossWave ? Math.min(4, Math.floor(n / 3)) : 0;
+      const heavies = n >= 6 && !bossWave ? Math.min(5, Math.floor(n / 4)) : 0;
+      // a onda aperta em precisão, dano, reação e atacantes, não só em vida
+      const k = (n - 1) * (this.diff.ramp || 1);
+      this.waveK = {
+        acc: 1 + Math.min(0.35, 0.03 * k),
+        dmg: 1 + Math.min(0.6, 0.035 * k),
+        react: Math.max(0.55, 1 - 0.04 * k),
+        shooters: this.diff.shooters + Math.min(4, Math.floor(k / 3)),
+      };
       const rushers = n >= 2 ? Math.floor(total * 0.3) : 0;
       const list = [];
       for (let i = 0; i < heavies; i++) list.push("heavy");
       for (let i = 0; i < marks; i++) list.push("marksman");
       for (let i = 0; i < rushers; i++) list.push("rusher");
+      // o inimigo próprio da fase entra na onda 3 e fica mais comum
+      const own = this.special && n >= 3 ? Math.min(6, Math.floor((n - 1) / 2)) : 0;
+      for (let i = 0; i < own && list.length < total; i++) list.push(this.special);
+      // robôs: drones na onda 4, cães na 6, depois alternando
+      const bot = n > 4 && n % 2 === 0 ? "dog" : "drone";
+      const bots = n >= 4 && !bossWave ? Math.min(5, Math.floor((n - 1) / 2)) : 0;
+      for (let i = 0; i < bots && list.length < total; i++) list.push(bot);
       while (list.length < total) list.push("grunt");
+      for (let i = list.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [list[i], list[j]] = [list[j], list[i]];
+      }
+      if (bossWave) list.unshift("boss");
+      // a onda chega em esquadrões, não de uma vez
+      this.queue = list;
+      this.waveActive = true;
+      this._sendSquad(bossWave ? 1 : 0);
+      if (this.onWave) this.onWave(n, list.length, {
+          marks,
+          heavies,
+          rushers,
+          boss: bossWave,
+          own,
+          fresh: n === 3 && own ? this.special : n === 4 || n === 6 ? bot : null,
+        });
+    }
+    // quantos cabem em cena: poucos no começo, mais a cada onda
+    _cap() {
+      return Math.min(MAX_ALIVE, (this.diff.cap || 5) + Math.floor((this.waveNumber - 1) * 0.7));
+    }
+    _squadSize() {
+      return Math.min(5, (this.waveNumber < 4 ? 3 : 4) + (this.diff.cap > 6 ? 1 : 0));
+    }
+    _sendSquad(extra) {
+      this.reinfT = this.diff.gap || 24;
+      this._spawnGroup(this.queue.splice(0, this._squadSize() + (extra || 0)));
+    }
+    // quantos esquadrões podem perseguir o jogador ao mesmo tempo
+    _engageMax() {
+      return 1 + Math.floor(this.waveNumber / 8) + (this.diff.cap > 6 ? 1 : 0);
+    }
+    _free2hunt(e) {
+      return this._hot.has(e.squad) || this._hot.size < this._engageMax();
+    }
+    _spawnGroup(list) {
+      this.squadId++;
       const pp = this.player ? this.player.position : { x: 0, z: 40 };
       const eye = this.player ? this.player.getPosition() : null;
       let pts = this.arena.enemySpawns.filter(
@@ -370,17 +477,18 @@
       );
       if (noLos.length >= 3) pts = noLos;
       if (!pts.length) pts = this.arena.enemySpawns;
-      list.forEach((t, i) => {
-        const b =
-          pts[(i + Math.floor(Math.random() * pts.length)) % pts.length];
+      // nem tão longe que a onda esfrie: prefere a metade mais próxima
+      const far = (p) => Math.hypot(p.x - pp.x, p.z - pp.z);
+      pts = pts.slice().sort((a, b) => far(a) - far(b)).slice(0, Math.max(3, Math.ceil(pts.length / 2)));
+      const b = pts[Math.floor(Math.random() * pts.length)];
+      list.forEach((t) => {
         const q =
           this.world.nearestWalkable(
-            b.x + (Math.random() - 0.5) * 3,
-            b.z + (Math.random() - 0.5) * 3,
+            b.x + (Math.random() - 0.5) * 6,
+            b.z + (Math.random() - 0.5) * 6,
           ) || b;
         this._spawnOne(q.x, q.z, t);
       });
-      if (this.onWave) this.onWave(n, list.length, { marks, heavies, rushers });
     }
 
     // ── Animação ──
@@ -420,71 +528,98 @@
 
     // ── Colisão de tiros do jogador (cilindro do corpo + esfera da cabeça) ──
     hitscan(o, d, maxT) {
-      let best = null;
+      let best = window.Foes.mineHit(this, o, d, maxT);
       for (const e of this.enemies) {
         if (e.dead) continue;
         const p = e.mesh.position;
-        // cabeça
-        const hx = p.x - o.x,
-          hy = p.y + 1.66 - o.y,
-          hz = p.z - o.z,
-          R = 0.21;
+        // cabeça: acompanha o osso (ou a frente do robô)
+        const h = this._headAt(e, this._tmpA),
+          hx = h.x - o.x,
+          hy = h.y - o.y,
+          hz = h.z - o.z,
+          R = e.cfg.robot ? e.cfg.hit.head : 0.18 * e.size;
         const tc = hx * d.x + hy * d.y + hz * d.z;
         if (tc > 0 && tc < maxT) {
           const dd = hx * hx + hy * hy + hz * hz - tc * tc;
           if (dd < R * R) {
             const t = tc - Math.sqrt(R * R - dd);
-            if (t > 0 && (!best || t < best.t))
-              best = { enemy: e, t, head: true };
+            if (t > 0) {
+              // o cilindro do corpo envolve a cabeça: sem este desvio ele sempre ganharia
+              if (!best || t < best.t) best = { enemy: e, t, head: true };
+              continue;
+            }
           }
         }
         // corpo (cilindro vertical)
+        const br = e.cfg.robot ? e.cfg.hit.r : 0.4 * e.size;
         const ox = o.x - p.x,
           oz = o.z - p.z,
           a = d.x * d.x + d.z * d.z;
         if (a < 1e-8) continue;
         const bq = 2 * (ox * d.x + oz * d.z),
-          c = ox * ox + oz * oz - 0.4 * 0.4,
+          c = ox * ox + oz * oz - br * br,
           disc = bq * bq - 4 * a * c;
         if (disc < 0) continue;
         const t = (-bq - Math.sqrt(disc)) / (2 * a);
         if (t < 0 || t > maxT) continue;
         const y = o.y + d.y * t;
-        if (y < p.y || y > p.y + 1.9) continue;
+        if (y < p.y + this._low(e) || y > p.y + this._top(e)) continue;
         if (!best || t < best.t) best = { enemy: e, t, head: false };
       }
       return best;
+    }
+    // faixa de altura ocupada pelo corpo
+    _low(e) {
+      return e.fly ? e.fly - 0.24 : 0;
+    }
+    _top(e) {
+      return e.fly ? e.fly + 0.24 : e.cfg.robot ? e.cfg.hit.top : 1.9 * e.size;
+    }
+    _headAt(e, out) {
+      const p = e.mesh.position, h = e.cfg.hit;
+      if (e.cfg.robot)
+        return out.set(p.x + Math.sin(e.yaw) * h.front, p.y + (e.fly || h.y), p.z + Math.cos(e.yaw) * h.front);
+      if (!e.gear.head) return out.set(p.x, p.y + 1.78 * e.size, p.z);
+      out.setFromMatrixPosition(e.gear.head.matrixWorld);
+      out.y += 0.12 * e.size;
+      return out;
     }
     rocketHit(pos) {
       for (const e of this.enemies) {
         if (e.dead) continue;
         const p = e.mesh.position;
         if (
-          Math.hypot(p.x - pos.x, p.z - pos.z) < 0.85 &&
-          pos.y > p.y - 0.2 &&
-          pos.y < p.y + 2.1
+          Math.hypot(p.x - pos.x, p.z - pos.z) < 0.85 * e.size &&
+          pos.y > p.y + this._low(e) - 0.2 &&
+          pos.y < p.y + this._top(e) + 0.2 * e.size
         )
           return true;
       }
       return false;
     }
-    explosionDamage(pt, radius, dmg) {
+    // blast identifica a explosão, para contar abates múltiplos
+    explosionDamage(pt, radius, dmg, owner, blast) {
+      window.Foes.blastMines(this, pt, radius);
       for (const e of this.enemies) {
         if (e.dead) continue;
         const p = e.mesh.position,
-          d = Math.hypot(p.x - pt.x, p.y + 1 - pt.y, p.z - pt.z);
+          d = Math.hypot(p.x - pt.x, p.y + (e.fly || (e.cfg.robot ? 0.5 : 1)) - pt.y, p.z - pt.z);
         if (d < radius)
           e.takeDamage(dmg * (1 - d / radius) + 15, {
             from: pt,
             explosion: true,
+            owner,
+            blast,
           });
       }
     }
 
     damage(e, amt, info) {
       if (e.dead) return;
+      amt = window.Foes.filter(e, amt, info);
       e.hp -= amt;
-      e.flinchT = 0.28;
+      if (this.onDamage) this.onDamage(e, amt, info);
+      if (!e.cfg.poise) e.flinchT = 0.28;
       if (info && info.from && !e.canSee) {
         e.lastKnown = info.from.clone();
         e.lastKnown.y = 0;
@@ -505,7 +640,9 @@
         }
       });
       e.hitFlash = 0.1;
-      if (
+      if (e.cfg.robot) {
+        if (e.hp > 0) window.GameAudio.clang(e.mesh.position);
+      } else if (
         e.hp > 0 &&
         Math.random() < 0.45 &&
         window.GameAudio &&
@@ -519,15 +656,40 @@
       e.state = S.DEAD;
       e.deathT = 7;
       e.burstLeft = 0;
+      const p = e.mesh.position;
+      const mate = this.enemies.find(
+        (o) => !o.dead && !o.cfg.robot && o.mesh.position.distanceTo(p) < 22,
+      );
+      if (mate) this._talk("down", mate);
       this._play(e, "die");
-      window.GameAudio && window.GameAudio.enemyDie(e.mesh.position);
+      if (e.cfg.robot) window.GameAudio.shatter(e.mesh.position);
+      else window.GameAudio.enemyDie(e.mesh.position);
       const head = info && info.head;
       const pts =
         100 +
         this.waveNumber * 15 +
         (head ? 50 : 0) +
-        (e.type === "heavy" ? 200 : e.type === "marksman" ? 80 : 0);
-      if (this.onKill) this.onKill(e, pts, head);
+        (e.type === "boss"
+          ? 1500
+          : e.type === "heavy"
+            ? 200
+            : e.type === "marksman"
+              ? 80
+              : window.Foes.NAMES[e.type]
+                ? 60
+                : 0);
+      if (e.gear.glint) this.scene.remove(e.gear.glint);
+      if (e === this.boss) {
+        this.boss = null;
+        window.FX.spawnPickup("health", e.mesh.position);
+        window.FX.spawnPickup(
+          "ammo",
+          e.mesh.position.clone().add(new THREE.Vector3(1.2, 0, 0)),
+        );
+      }
+      window.Foes.onDeath(this, e, info);
+      if (info && info.self) return; // detonou sozinho: não conta para o jogador
+      if (this.onKill) this.onKill(e, pts, info || {});
       const r = Math.random();
       if (r < 0.3 && window.FX)
         window.FX.spawnPickup("health", e.mesh.position);
@@ -535,10 +697,33 @@
         window.FX.spawnPickup("ammo", e.mesh.position);
     }
 
+    _talk(kind, e) {
+      if (e.cfg.robot) return;
+      window.GameAudio.talk(kind, e.mesh.position, e.type === "boss");
+    }
+    // granada do jogador caiu perto: quem estiver ao alcance avisa os outros
+    grenadeNear(pos) {
+      const e = this.enemies.find(
+        (o) => !o.dead && !o.cfg.robot && o.mesh.position.distanceTo(pos) < 8,
+      );
+      if (e) this._talk("grenade", e);
+    }
+
     // ── Eventos sonoros ──
     noise(pos, radius) {
+      // só o esquadrão mais próximo responde; quem está colado ouve de qualquer jeito
+      let near = null, nd = 1e9;
+      if (this._hot.size < this._engageMax())
+        for (const e of this.enemies) {
+          const d = e.mesh.position.distanceTo(pos);
+          if (!e.dead && !this._hot.has(e.squad) && d < nd) {
+            nd = d;
+            near = e.squad;
+          }
+        }
       for (const e of this.enemies) {
         if (e.dead) continue;
+        if (e.squad !== near && !this._hot.has(e.squad) && e.mesh.position.distanceTo(pos) > 18) continue;
         const d = Math.hypot(
           e.mesh.position.x - pos.x,
           e.mesh.position.z - pos.z,
@@ -562,7 +747,7 @@
     }
     _shout(e, pos) {
       for (const o of this.enemies) {
-        if (o === e || o.dead) continue;
+        if (o === e || o.dead || o.squad !== e.squad) continue;
         if (
           o.mesh.position.distanceTo(e.mesh.position) < 30 &&
           !(o.state === S.COMBAT && o.canSee)
@@ -598,7 +783,7 @@
 
     _repath(e) {
       const p = e.mesh.position;
-      const path = this.world.findPath(p.x, p.z, e.dest.x, e.dest.z);
+      const path = this.world.findPath(p.x, p.z, e.dest.x, e.dest.z, p.y);
       e.path = path || [];
       e.pathIdx = 0;
       e.needPath = false;
@@ -619,12 +804,23 @@
       let shooters = 0;
       for (const e of this.enemies) if (!e.dead && e.burstLeft > 0) shooters++;
       this._shooters = shooters;
+      this._hot.clear();
+      for (const e of this.enemies)
+        if (!e.dead && (e.state === S.COMBAT || e.state === S.COVER || e.state === S.INVESTIGATE)) this._hot.add(e.squad);
+      window.Foes.updateMines(this, dt, pFeet);
+      for (let i = this.timers.length - 1; i >= 0; i--) {
+        const k = this.timers[i];
+        k.t -= dt;
+        if (k.t > 0) continue;
+        this.timers.splice(i, 1);
+        k.fn();
+      }
 
       for (const e of this.enemies) {
         if (e.mixer) e.mixer.update(dt);
         if (e.hitFlash > 0) {
           e.hitFlash -= dt;
-          if (e.hitFlash <= 0 && !e.dead)
+          if (e.hitFlash <= 0)
             e.mesh.traverse((o) => {
               if (o.isMesh && o.material && o.material.emissive)
                 (Array.isArray(o.material) ? o.material : [o.material]).forEach(
@@ -633,6 +829,7 @@
             });
         }
         if (e.dead) {
+          window.EnemyGear.update(e, dt);
           e.deathT -= dt;
           if (e.deathT < 1.5)
             e.mesh.traverse((o) => {
@@ -647,23 +844,35 @@
           continue;
         }
         this._think(e, dt, pEye, pFeet, player);
+        this._special(e, dt, pFeet, player);
+        if (e.dead) continue; // detonador
+        const burn = e.cfg.fireproof ? 0 : window.FX.burnAt(e.mesh.position);
+        if (burn) {
+          e.burnAcc += burn * dt;
+          if (e.burnAcc > 8) {
+            e.takeDamage(e.burnAcc, { fire: true });
+            e.burnAcc = 0;
+            if (e.dead) continue;
+          }
+        }
         this._move(e, dt);
         this._animate(e);
+        window.EnemyGear.update(e, dt);
       }
       // ── colisão jogador ↔ inimigos (círculos no plano XZ) ──
       {
         const PR = player.radius || 0.4,
-          ER = 0.5,
-          MIN = PR + ER;
+          ER = 0.5;
         const pp = player.position;
         let touched = false;
         for (const e of this.enemies) {
           if (e.dead) continue;
           const p = e.mesh.position;
-          if (Math.abs(p.y - pp.y) > 1.5) continue; // jogador em plano muito diferente
+          if (e.fly || Math.abs(p.y - pp.y) > 1.5) continue; // voando ou em plano muito diferente
           const dx = p.x - pp.x,
             dz = p.z - pp.z,
-            d2 = dx * dx + dz * dz;
+            d2 = dx * dx + dz * dz,
+            MIN = PR + ER * e.size;
           if (d2 >= MIN * MIN) continue;
           const d = Math.sqrt(d2);
           const inv = d > 1e-4 ? 1 / d : 0;
@@ -682,25 +891,36 @@
       for (let i = this.enemies.length - 1; i >= 0; i--) {
         const e = this.enemies[i];
         if (e.dead && e.deathT <= 0) {
-          this.scene.remove(e.mesh);
-          e.mesh.traverse((o) => {
-            if (o.isMesh && o.material)
-              (Array.isArray(o.material) ? o.material : [o.material]).forEach(
-                (m) => m.dispose(),
-              );
-          });
+          this._free(e);
           this.enemies.splice(i, 1);
         }
       }
       const alive = this.enemies.reduce((n, e) => n + (e.dead ? 0 : 1), 0);
-      if (alive === 0) {
+      if (alive + this.queue.length <= 2)
+        // últimos inimigos vêm até o jogador, sem caçada demorada
+        for (const e of this.enemies) e.huntT = Math.min(e.huntT, 3);
+      if (this.queue.length) {
+        this.reinfT -= dt;
+        // quase limpo: o próximo não demora; senão, chega no tempo se houver espaço
+        if (alive <= (this.waveNumber < 6 ? 1 : 2)) this.reinfT = Math.min(this.reinfT, NEXT_SQUAD);
+        if (this.reinfT <= 0 && alive + Math.min(this._squadSize(), this.queue.length) <= this._cap() + (this.boss ? 1 : 0))
+          this._sendSquad();
+      } else if (alive === 0 && this.waveActive) {
+        this.waveActive = false;
+        this.respawnTimer = 0;
+        window.Foes.clearMines(this);
+        if (this.onWaveClear) {
+          this.hold = true;
+          this.onWaveClear(this.waveNumber);
+        }
+      } else if (alive === 0 && !this.hold) {
         this.respawnTimer += dt;
         if (this.respawnTimer >= this.respawnDelay) {
           this.respawnTimer = 0;
           this.spawnWave();
         }
       } else this.respawnTimer = 0;
-      this.alive = alive;
+      this.alive = alive + this.queue.length;
     }
 
     _think(e, dt, pEye, pFeet, player) {
@@ -718,7 +938,7 @@
           dz = pEye.z - p.z,
           dist = Math.hypot(dx, dz);
         let see = false;
-        if (dist < 85) {
+        if (dist < (e.hadContact || this._free2hunt(e) ? 85 : 38)) {
           const fx = Math.sin(e.yaw),
             fz = Math.cos(e.yaw);
           const cosA = (dx * fx + dz * fz) / (dist || 1);
@@ -728,7 +948,7 @@
           if (inFov)
             see = this.world.los(
               p.x,
-              p.y + 1.62,
+              p.y + (e.fly || 1.62),
               p.z,
               pEye.x,
               pEye.y - (player.crouching ? 0.1 : 0.25),
@@ -736,7 +956,7 @@
             );
         }
         if (see && !e.canSee && !e.hadContact) {
-          e.react = cfg.react * d.react * (0.75 + Math.random() * 0.6);
+          e.react = cfg.react * d.react * this.waveK.react * (0.75 + Math.random() * 0.6);
         }
         if (see && !e.canSee && e.state !== S.COMBAT) {
           e.react = Math.max(e.react, 0.25 * d.react);
@@ -749,6 +969,7 @@
           if (e.state !== S.COMBAT && e.state !== S.COVER) {
             e.state = S.COMBAT;
             this._shout(e, e.lastKnown);
+            this._talk("contact", e);
             e.repoT = 3 + Math.random() * 3;
           }
         } else e.seenT += 0.15;
@@ -758,6 +979,17 @@
 
       switch (e.state) {
         case S.PATROL: {
+          if (e.huntT <= 0 && !this._free2hunt(e)) {
+            // outro esquadrão já está em combate: este cerca de longe
+            e.huntT = 5 + Math.random() * 4;
+            const ring = this.arena.patrolNodes.filter((n) => {
+              const r = Math.hypot(n.x - pFeet.x, n.z - pFeet.z);
+              return r > 22 && r < 40;
+            });
+            const n = ring[Math.floor(Math.random() * ring.length)];
+            if (n) this._setDest(e, n.x, n.z, false, true);
+            break;
+          }
           if (e.huntT <= 0) {
             // "sente" o jogador: vai investigar a região
             e.huntT = 16 + Math.random() * 12;
@@ -821,7 +1053,8 @@
           if (
             e.hp < e.maxHp * 0.3 &&
             e.coverCd <= 0 &&
-            cfg !== TYPES.heavy &&
+            !cfg.poise &&
+            !cfg.robot &&
             e.canSee
           ) {
             const nodes = this.arena.patrolNodes;
@@ -838,6 +1071,7 @@
             }
             if (best) {
               e.state = S.COVER;
+              this._talk("cover", e);
               e.coverT = 3 + Math.random() * 3;
               this._setDest(e, best.x, best.z, true, true);
               e.coverCd = 14;
@@ -870,6 +1104,7 @@
                 const n = cand[Math.floor(Math.random() * cand.length)];
                 this._setDest(e, n.x, n.z, true, true);
                 e.repoActive = 7;
+                this._talk("flank", e);
                 break;
               }
             } else if (e.repoT <= 0) e.repoT = 2 + Math.random() * 3;
@@ -895,7 +1130,7 @@
                     Math.random() < 0.25 ? 0 : Math.random() < 0.5 ? -1 : 1;
                 }
                 const slow =
-                  cfg === TYPES.marksman || cfg === TYPES.heavy ? 0.25 : 0.7;
+                  cfg === TYPES.marksman || cfg.poise ? 0.25 : 0.7;
                 sx = -nz * e.strafeDir;
                 sz = nx * e.strafeDir;
                 sp = e.spd * slow * (e.strafeDir ? 1 : 0);
@@ -958,6 +1193,7 @@
           e.shotCd = 1 / cfg.rate;
           if (e.mag <= 0) {
             e.reloadT = 2.2;
+            this._talk("reload", e);
             e.burstLeft = 0;
           }
           if (e.burstLeft <= 0)
@@ -966,7 +1202,7 @@
         }
       } else {
         e.burstCd -= dt;
-        if (e.burstCd <= 0 && this._shooters < this.diff.shooters) {
+        if (e.burstCd <= 0 && (this._shooters < this.waveK.shooters || e.type === "boss")) {
           e.burstLeft =
             cfg.burst[0] +
             Math.floor(Math.random() * (cfg.burst[1] - cfg.burst[0] + 1));
@@ -974,6 +1210,84 @@
           this._shooters++;
         } else if (e.burstCd <= 0) e.burstCd = 0.4 + Math.random() * 0.4; // sem "ficha": espera
       }
+    }
+
+    // elementos próprios de cada tipo: brilho da luneta e ataques do chefe
+    _special(e, dt, pFeet, player) {
+      const gl = e.gear.glint;
+      if (gl) {
+        // a luneta reluz antes do disparo: aviso para o jogador se proteger
+        const aim = e.state === S.COMBAT && e.canSee && e.burstCd < 1.1;
+        gl.visible = aim;
+        if (aim) {
+          e.socket.getWorldPosition(gl.position);
+          gl.position.x += Math.sin(e.yaw) * 0.35;
+          gl.position.z += Math.cos(e.yaw) * 0.35;
+          gl.position.y += 0.15;
+          const d = gl.position.distanceTo(player.getPosition());
+          gl.scale.setScalar(
+            (0.25 + d * 0.022) *
+              (1.2 - Math.max(0, e.burstCd) * 0.6) *
+              (0.85 + Math.random() * 0.3),
+          );
+        }
+      }
+      if (e.type !== "boss") return window.Foes.update(this, e, dt, pFeet, player);
+      if (!e.enraged && e.hp < e.maxHp * 0.5) {
+        e.enraged = true;
+        e.runK = 1.5;
+        e.spd *= 1.5;
+        e.salvoT = Math.min(e.salvoT, 1.5);
+        this.queue.push("rusher", "rusher", "rusher");
+        this._talk("rage", e);
+        if (this.onBoss) this.onBoss("enrage", e);
+      }
+      if (e.kind !== "juggernaut") return window.Foes.update(this, e, dt, pFeet, player);
+      // salva de foguetes: o núcleo cresce por 1,2 s antes
+      if (e.canSee || e.salvoN > 0) e.salvoT -= dt;
+      const warn = e.salvoN === 0 && e.salvoT < 1.2 ? 1.2 - e.salvoT : 0;
+      if (e.gear.core) e.gear.core.scale.setScalar(1 + warn * 1.6);
+      if (warn && !e.warned) {
+        e.warned = true;
+        window.GameAudio.bossWarn(e.mesh.position);
+      }
+      if (e.salvoT <= 0) {
+        if (e.salvoN === 0) e.salvoN = e.enraged ? 5 : 3;
+        const p = e.mesh.position;
+        this._rocket(
+          e,
+          new THREE.Vector3(p.x, p.y + 2.5, p.z),
+          pFeet,
+          player,
+          Math.hypot(pFeet.x - p.x, pFeet.z - p.z),
+          32,
+          2.2,
+        );
+        e.salvoN--;
+        e.salvoT = e.salvoN > 0 ? 0.3 : e.enraged ? 5 : 8;
+        if (!e.salvoN) e.warned = false;
+      }
+    }
+    _rocket(e, muzzle, pFeet, player, dist, dmg, scatter) {
+      const t = dist / 20, // lidera o alvo
+        r = () => (Math.random() - 0.5) * 2 * scatter;
+      const dir = new THREE.Vector3(
+        pFeet.x + player.vel.x * t * 0.8 + r(),
+        pFeet.y + (player.crouching ? 0.75 : 1.15) - scatter * 0.3,
+        pFeet.z + player.vel.z * t * 0.8 + r(),
+      )
+        .sub(muzzle)
+        .normalize();
+      window.FX.rocket(
+        muzzle,
+        dir,
+        "enemy",
+        20,
+        dmg * this.diff.dmg * this.waveK.dmg,
+        4.5,
+      );
+      window.GameAudio.enemyShot(5, muzzle);
+      window.FX.muzzle(muzzle, 0.9);
     }
 
     _shoot(e, pEye, pFeet, player, dist) {
@@ -994,14 +1308,7 @@
         pFeet.z,
       );
       if (cfg.rocket) {
-        // lidera o alvo
-        const t = dist / 20;
-        target.x += player.vel.x * t * 0.8;
-        target.z += player.vel.z * t * 0.8;
-        const dir = target.clone().sub(muzzle).normalize();
-        window.FX.rocket(muzzle, dir, "enemy", 20, 50 * d.dmg, 4.5);
-        window.GameAudio.enemyShot(5, muzzle);
-        window.FX.muzzle(muzzle, 0.9);
+        this._rocket(e, muzzle, pFeet, player, dist, 50, 0);
         return;
       }
       // chance de acerto
@@ -1011,6 +1318,7 @@
       let pHit =
         cfg.acc *
         d.acc *
+        this.waveK.acc *
         (1 - Math.min(0.85, dist / (cfg.range * 1.5))) *
         moveE *
         moveP *
@@ -1054,6 +1362,8 @@
         blocked = true;
         end = muzzle.clone().addScaledVector(dir, wh.t);
         window.FX.impact(end, { x: wh.nx, y: wh.ny, z: wh.nz }, "world");
+        if (wh.solid && wh.solid.barrel)
+          this.arena.hitBarrel(wh.solid.barrel, 8);
       } else
         end = muzzle.clone().addScaledVector(dir, hit ? tPlayer : len + 20);
       window.FX.tracer(muzzle, end, 0xff9a55, 0.014, 0.08);
@@ -1061,7 +1371,7 @@
       window.GameAudio.enemyShot(cfg.wIdx, muzzle);
       if (hit && !blocked) {
         this.onDamagePlayer(
-          Math.round(cfg.dmg * d.dmg * (0.85 + Math.random() * 0.3)),
+          Math.round(cfg.dmg * d.dmg * this.waveK.dmg * (0.85 + Math.random() * 0.3)),
           e.mesh.position,
         );
       } else if (!blocked) {
@@ -1085,8 +1395,12 @@
         tz = 0,
         sp = 0;
       const stunned = e.flinchT > 0 ? 0.35 : 1;
-      // caminho
-      if (e.dest) {
+      if (e.forced) {
+        // investida do chefe: ignora o caminho
+        tx = e.forced.x;
+        tz = e.forced.z;
+        sp = e.forced.s;
+      } else if (e.dest) {
         e.pathT -= dt;
         if ((e.needPath || e.pathT <= 0) && this._budget > 0) {
           this._budget--;
@@ -1106,7 +1420,7 @@
               L = Math.hypot(dx, dz) || 1;
             tx = dx / L;
             tz = dz / L;
-            sp = e.run ? cfg.run * this.diff.spd : e.spd * 0.55;
+            sp = e.run ? cfg.run * this.diff.spd * e.runK : e.spd * 0.55;
             e.arrived = false;
           } else if (!e.needPath && e.path.length) {
             e.arrived = true;
@@ -1199,21 +1513,31 @@
       else this._play(e, "idle");
     }
 
+    // tira o corpo de cena e libera materiais e textura de ossos da GPU
+    _free(e) {
+      this.scene.remove(e.mesh);
+      if (e.gear.glint) e.gear.glint.material.dispose();
+      const bones = new Set();
+      e.mesh.traverse((o) => {
+        if (o.isSkinnedMesh) bones.add(o.skeleton);
+        if (o.isMesh) [].concat(o.material).forEach((m) => m.dispose());
+      });
+      bones.forEach((s) => s.dispose());
+    }
     clear() {
+      this.boss = null;
+      this.timers = [];
+      window.Foes.clearMines(this);
       for (const e of this.enemies) {
+        if (e.gear.glint) this.scene.remove(e.gear.glint);
         if (e.mixer) e.mixer.stopAllAction();
-        if (e.mesh && e.mesh.parent) e.mesh.parent.remove(e.mesh);
-        e.mesh &&
-          e.mesh.traverse((o) => {
-            if (o.isMesh && o.material)
-              (Array.isArray(o.material) ? o.material : [o.material]).forEach(
-                (m) => m.dispose(),
-              );
-          });
+        this._free(e);
       }
       this.enemies = [];
       this.waveNumber = 0;
       this.respawnTimer = 0;
+      this.queue = [];
+      this.waveActive = this.hold = false;
     }
   }
   window.EnemyManager = EnemyManager;

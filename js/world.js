@@ -111,7 +111,7 @@ class World {
 
   // raio contra sólidos + plano do chão. Retorna {t, nx,ny,nz} ou null
   raycast(ox, oy, oz, dx, dy, dz, maxT) {
-    let best = maxT, nx = 0, ny = 0, nz = 0, hit = false;
+    let best = maxT, nx = 0, ny = 0, nz = 0, hit = false, solid = null;
     const S = this.solids;
     const ix = 1 / (dx || 1e-9), iy = 1 / (dy || 1e-9), iz = 1 / (dz || 1e-9);
     for (let i = 0; i < S.length; i++) {
@@ -129,14 +129,38 @@ class World {
       if (b < tmax) tmax = b;
       if (tmax < 0 || tmin > tmax || tmin >= best) continue;
       if (tmin < 0) continue; // origem dentro do sólido
-      best = tmin; hit = true;
+      best = tmin; hit = true; solid = s;
       nx = ax === 0 ? sg : 0; ny = ax === 1 ? sg : 0; nz = ax === 2 ? sg : 0;
+    }
+    for (const r of this.ramps) {
+      const h = this._rayRamp(r, ox, oy, oz, dx, dy, dz, best);
+      if (h) { best = h.t; nx = h.nx; ny = h.ny; nz = h.nz; hit = true; solid = null; }
     }
     if (dy < -1e-6) {
       const t = -oy / dy;
-      if (t > 0 && t < best) { best = t; hit = true; nx = 0; ny = 1; nz = 0; }
+      if (t > 0 && t < best) { best = t; hit = true; solid = null; nx = 0; ny = 1; nz = 0; }
     }
-    return hit ? { t: best, nx, ny, nz } : null;
+    return hit ? { t: best, nx, ny, nz, solid } : null;
+  }
+
+  // raio contra a cunha da rampa: recorta o raio pelos semiespaços n·p <= d que a delimitam
+  _rayRamp(r, ox, oy, oz, dx, dy, dz, maxT) {
+    const s = (r.hB - r.hA) / (r.b - r.a), c = r.hA - s * r.a, L = Math.hypot(1, s);
+    const alongX = r.axis === 'x';
+    const planes = [
+      [-1, 0, 0, -r.x0], [1, 0, 0, r.x1], [0, 0, -1, -r.z0], [0, 0, 1, r.z1],
+      [alongX ? -s / L : 0, 1 / L, alongX ? 0 : -s / L, c / L],
+    ];
+    let t0 = -Infinity, t1 = maxT, n = null;
+    for (const p of planes) {
+      const den = p[0] * dx + p[1] * dy + p[2] * dz, num = p[3] - (p[0] * ox + p[1] * oy + p[2] * oz);
+      if (Math.abs(den) < 1e-9) { if (num < 0) return null; continue; }
+      const t = num / den;
+      if (den < 0) { if (t > t0) { t0 = t; n = p; } } else if (t < t1) t1 = t;
+      if (t0 > t1) return null;
+    }
+    if (!n || t0 < 0 || t0 >= maxT) return null;
+    return { t: t0, nx: n[0], ny: n[1], nz: n[2] };
   }
 
   // linha de visão entre dois pontos (sem paredes no meio)
@@ -150,26 +174,68 @@ class World {
 
   // ───────────── NAVEGAÇÃO ─────────────
   buildNav() {
-    const { gx, gz, cell, ox, oz } = this;
-    this.walk = new Uint8Array(gx * gz);
-    this.hgt = new Float32Array(gx * gz);
+    this.open = new Uint8Array(this.gx * this.gz); // células livres de obstáculo
+    this.walk = new Uint8Array(this.gx * this.gz); // as livres que também são alcançáveis a pé
+    this.hgt = new Float32Array(this.gx * this.gz);
+    this._navRect(0, 0, this.gx - 1, this.gz - 1);
+  }
+  // refaz só as células ao redor de um obstáculo que surgiu ou sumiu
+  refreshNav(x, z, r) {
+    const a = this.cellOf(x - r, z - r), b = this.cellOf(x + r, z + r);
+    this._navRect(Math.max(0, a.cx), Math.max(0, a.cz), Math.min(this.gx - 1, b.cx), Math.min(this.gz - 1, b.cz));
+  }
+  removeSolid(s) {
+    const i = this.solids.indexOf(s);
+    if (i >= 0) this.solids.splice(i, 1);
+  }
+  _navRect(cx0, cz0, cx1, cz1) {
+    const { gx, cell, ox, oz } = this;
     const R = 0.58;
-    const blockers = this.solids.filter(s => !s.walk && (s.max[1] - s.min[1]) > STEP && s.min[1] < EYE_CLEAR);
-    for (let z = 0; z < gz; z++) {
-      for (let x = 0; x < gx; x++) {
+    const blockers = this.solids.filter(s => !s.walk && (s.max[1] - s.min[1]) > STEP);
+    for (let z = cz0; z <= cz1; z++) {
+      for (let x = cx0; x <= cx1; x++) {
         const cx = ox + (x + 0.5) * cell, cz = oz + (z + 0.5) * cell;
+        const h = this.surfaceAt(cx, cz);
         let ok = 1;
         for (const s of blockers) {
+          if (s.min[1] >= h + EYE_CLEAR || s.max[1] <= h + STEP) continue; // acima da cabeça ou sob o piso local
           const px = cx < s.min[0] ? s.min[0] : cx > s.max[0] ? s.max[0] : cx;
           const pz = cz < s.min[2] ? s.min[2] : cz > s.max[2] ? s.max[2] : cz;
           const dx = cx - px, dz = cz - pz;
           if (dx * dx + dz * dz < R * R) { ok = 0; break; }
         }
         const i = z * gx + x;
-        this.walk[i] = ok;
-        this.hgt[i] = this.surfaceAt(cx, cz);
+        this.open[i] = ok;
+        this.hgt[i] = h;
       }
     }
+    this._keepMain();
+  }
+  // só a maior região contínua vale como caminho: quem estiver num canto isolado
+  // é procurado a partir do ponto alcançável mais próximo
+  _keepMain() {
+    const { gx, open, hgt, walk } = this, N = open.length, label = new Int32Array(N), stack = [];
+    let best = 0, bestN = 0, id = 0;
+    for (let s = 0; s < N; s++) {
+      if (!open[s] || label[s]) continue;
+      let n = 0;
+      label[s] = ++id;
+      stack.push(s);
+      while (stack.length) {
+        const i = stack.pop(), x = i % gx;
+        n++;
+        for (const j of [x > 0 ? i - 1 : -1, x < gx - 1 ? i + 1 : -1, i - gx, i + gx]) {
+          if (j < 0 || j >= N || !open[j] || label[j] || Math.abs(hgt[j] - hgt[i]) > 0.7) continue;
+          label[j] = id;
+          stack.push(j);
+        }
+      }
+      if (n > bestN) {
+        bestN = n;
+        best = id;
+      }
+    }
+    for (let i = 0; i < N; i++) walk[i] = label[i] === best && best ? 1 : 0;
   }
   cellOf(x, z) {
     return { cx: Math.floor((x - this.ox) / this.cell), cz: Math.floor((z - this.oz) / this.cell) };
@@ -179,7 +245,9 @@ class World {
     if (cx < 0 || cz < 0 || cx >= this.gx || cz >= this.gz) return false;
     return !!this.walk[cz * this.gx + cx];
   }
-  nearestWalkable(x, z) {
+  // com y, prefere a célula alcançável a partir dessa altura (evita mirar na plataforma acima da via)
+  nearestWalkable(x, z, y) {
+    let other = null;
     let { cx, cz } = this.cellOf(x, z);
     cx = Math.max(0, Math.min(this.gx - 1, cx)); cz = Math.max(0, Math.min(this.gz - 1, cz));
     if (this.walk[cz * this.gx + cx]) return { x: this.ox + (cx + 0.5) * this.cell, z: this.oz + (cz + 0.5) * this.cell };
@@ -188,10 +256,15 @@ class World {
         if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
         const x2 = cx + dx, z2 = cz + dz;
         if (x2 < 0 || z2 < 0 || x2 >= this.gx || z2 >= this.gz) continue;
-        if (this.walk[z2 * this.gx + x2]) return { x: this.ox + (x2 + 0.5) * this.cell, z: this.oz + (z2 + 0.5) * this.cell };
+        const i = z2 * this.gx + x2;
+        if (!this.walk[i]) continue;
+        const c = { x: this.ox + (x2 + 0.5) * this.cell, z: this.oz + (z2 + 0.5) * this.cell };
+        if (y === undefined || Math.abs(this.hgt[i] - y) <= 0.7) return c;
+        if (!other) other = c;
       }
+      if (other && r > 2) break;
     }
-    return null;
+    return other;
   }
   lineClear(x0, z0, x1, z1) {
     const dx = x1 - x0, dz = z1 - z0, d = Math.hypot(dx, dz);
@@ -211,9 +284,9 @@ class World {
   }
 
   // A* em grade 8-vizinhos. Retorna lista de waypoints [{x,z}] (já suavizada) ou null
-  findPath(sx, sz, tx, tz) {
+  findPath(sx, sz, tx, tz, sy) {
     const gx = this.gx, gz = this.gz, walk = this.walk, hgt = this.hgt;
-    const s = this.nearestWalkable(sx, sz), t = this.nearestWalkable(tx, tz);
+    const s = this.nearestWalkable(sx, sz, sy), t = this.nearestWalkable(tx, tz);
     if (!s || !t) return null;
     const sc = this.cellOf(s.x, s.z), tc = this.cellOf(t.x, t.z);
     const start = sc.cz * gx + sc.cx, goal = tc.cz * gx + tc.cx;
